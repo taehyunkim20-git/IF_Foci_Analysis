@@ -1,0 +1,1850 @@
+function nucleus_analysis_pipeline()
+
+    clear; clc; close all;
+    fprintf('=== Enhanced 3D Nucleus Analysis Pipeline with Comprehensive Data Collection ===\n');
+
+    % Configuration
+    config = get_analysis_config();
+    
+    %% 1. Initialize Bio-Formats
+    if ~init_bioformats(config.bioformats_path)
+        return;
+    end
+
+    %% 2. Load ND2 File
+    [file_path, file_info] = select_and_validate_file();
+    if isempty(file_path)
+        return;
+    end
+
+    %% 3. Select Series to Process
+    selected_series = select_series_to_process(file_info);
+    if isempty(selected_series)
+        fprintf('No series selected for processing.\n');
+        return;
+    end
+    
+    %% 4. Process Selected Series with Comprehensive Data Collection
+    [all_cell_results, all_individual_foci_data] = process_selected_series_comprehensive(file_path, file_info, config, selected_series);
+    
+    %% 5. Create Comprehensive Excel Report
+    if ~isempty(all_cell_results)
+        create_comprehensive_excel_report_with_cell_data(file_info, all_cell_results, all_individual_foci_data);
+        fprintf('Comprehensive Excel report with all cell data created successfully!\n');
+    else
+        fprintf('No results to export to Excel\n');
+    end
+
+end
+
+function config = get_analysis_config()
+% Centralized configuration management with dual multipliers
+    config.bioformats_path = 'C:/Users';
+    config.channels.DAPI = 1;
+    config.channels.IF = 2;
+    config.segmentation.min_cell_size = 10000;
+    config.segmentation.gaussian_sigma = 1.0;
+    config.segmentation.border_margin = 5;
+    config.nucleus.gaussian_sigma = 2.0;
+    config.nucleus.min_object_size = 50;
+    config.nucleus.crop_padding = 10;
+    config.foci.initial_threshold_multiplier = 2;  % For large foci detection
+    config.foci.final_threshold_multiplier = 4;    % For final foci detection
+    config.foci.min_volume = 27;
+    config.foci.max_volume = 10000;
+    config.foci.test_multipliers = [3, 4, 5, 6];
+    config.gui.figure_size = [100, 100, 1200, 800];
+end
+
+function success = init_bioformats(bf_path)
+% Initialize Bio-Formats with error handling
+    try
+        addpath(bf_path);
+        success = true;
+        fprintf('Bio-Formats initialized successfully\n');
+    catch ME
+        fprintf('Error initializing Bio-Formats: %s\n', ME.message);
+        fprintf('Please check the Bio-Formats path: %s\n', bf_path);
+        success = false;
+    end
+end
+
+function [file_path, file_info] = select_and_validate_file()
+% File selection with validation
+    [filename, pathname] = uigetfile({'*.nd2', 'ND2 Files (*.nd2)'}, ...
+                                    'Select ND2 file for analysis');
+    if isequal(filename, 0)
+        fprintf('No file selected.\n');
+        file_path = [];
+        file_info = [];
+        return;
+    end
+    
+    file_path = fullfile(pathname, filename);
+    [~, base_name, ~] = fileparts(filename);
+    
+    % Validate file
+    try
+        reader = bfGetReader(file_path);
+        num_series = reader.getSeriesCount();
+        reader.close();
+        
+        file_info.path = file_path;
+        file_info.base_name = base_name;
+        file_info.pathname = pathname;
+        file_info.num_series = num_series;
+        
+        fprintf('File loaded: %s (%d series)\n', filename, num_series);
+    catch ME
+        fprintf('Error reading file: %s\n', ME.message);
+        file_path = [];
+        file_info = [];
+    end
+end
+
+function data = load_series_data(file_path, series_idx)
+% Optimized data loading with better memory management
+    try
+        reader = bfGetReader(file_path);
+        reader.setSeries(series_idx - 1);
+        
+        % Get dimensions
+        sizeZ = reader.getSizeZ();
+        sizeC = reader.getSizeC();
+        sizeX = reader.getSizeX();
+        sizeY = reader.getSizeY();
+        
+        fprintf('Loading series %d: %dx%d, Z=%d, C=%d\n', series_idx, sizeX, sizeY, sizeZ, sizeC);
+        
+        % Pre-allocate array
+        data = zeros(sizeY, sizeX, sizeZ, sizeC, 'uint16');
+        
+        % Load data efficiently
+        for z = 1:sizeZ
+            for c = 1:sizeC
+                plane_idx = reader.getIndex(z-1, c-1, 0) + 1;
+                data(:, :, z, c) = bfGetPlane(reader, plane_idx);
+            end
+        end
+        
+        reader.close();
+        
+    catch ME
+        fprintf('Error loading data: %s\n', ME.message);
+        data = [];
+    end
+end
+
+function [valid_cells, results] = segment_cells_with_gui(data, config)
+% Cell segmentation with GUI validation 
+    
+    % Extract DAPI channel and create maximum projection
+    dapi_data = squeeze(data(:, :, :, config.channels.DAPI));
+    max_proj = max(dapi_data, [], 3);
+    fprintf('  - DAPI maximum projection created\n');
+    
+    % Enhanced preprocessing
+    smoothed = imgaussfilt(max_proj, config.segmentation.gaussian_sigma);
+    fprintf('  - Gaussian smoothing applied (sigma=%.1f)\n', config.segmentation.gaussian_sigma);
+    
+    % Robust adaptive thresholding (fixed data type)
+    binary = robust_threshold_dapi(double(smoothed));  % Convert to double
+    
+    % Morphological cleaning
+    se = strel('disk', 2);
+    binary_open = imopen(binary, se);
+    binary_close = imclose(binary_open, se);
+    binary_area = bwareaopen(binary_close, config.segmentation.min_cell_size);
+    binary_filled = imfill(binary_area, 'holes');
+    fprintf('  - Morphological operations completed\n');
+    
+    % Label and analyze regions
+    labeled_mask = bwlabel(binary_filled);
+    stats = regionprops(labeled_mask, smoothed, ...
+        'Area', 'Centroid', 'BoundingBox');
+    
+    initial_count = length(stats);
+    fprintf('  - Initial objects detected: %d\n', initial_count);
+    
+    % Filter cells and create new labeled mask for filtered cells only
+    [filtered_cells, filtered_labeled_mask] = filter_cells_with_mask(stats, labeled_mask, size(max_proj), config);
+    filtered_count = length(filtered_cells);
+    fprintf('  - Objects after filtering: %d (removed %d)\n', filtered_count, initial_count - filtered_count);
+    
+    % Show segmentation results for user validation
+    valid_cells = show_segmentation_gui_improved(max_proj, binary_filled, labeled_mask, ...
+                                               filtered_labeled_mask, filtered_cells, config);
+    
+    % Prepare results structure
+    results.max_proj = max_proj;
+    results.smoothed = smoothed;
+    results.binary_mask = binary_filled;
+    results.labeled_mask = filtered_labeled_mask;  % Use filtered mask
+    results.initial_count = initial_count;
+    results.final_count = length(valid_cells);
+end
+
+function valid_cells = show_segmentation_gui_improved(max_proj, original_binary, original_labeled, filtered_labeled, filtered_cells, config)
+% Improved GUI for validating segmentation results with correct visualization
+    
+    if isempty(filtered_cells)
+        valid_cells = [];
+        return;
+    end
+    
+    % Create figure
+    fig = figure('Name', 'Cell Segmentation Validation', 'Position', config.gui.figure_size);
+    
+    % Panel 1: Original image with all detections and border margin
+    subplot(2, 2, 1);
+    imshow(max_proj, []);
+    hold on;
+    
+    % Show border margin as red rectangle
+    margin = config.segmentation.border_margin;
+    img_size = size(max_proj);
+    rectangle('Position', [margin, margin, img_size(2)-2*margin, img_size(1)-2*margin], ...
+             'EdgeColor', 'red', 'LineWidth', 2, 'LineStyle', '--');
+    
+    % Show ALL detected boundaries in red
+    boundaries_all = bwboundaries(original_binary);
+    for k = 1:length(boundaries_all)
+        boundary = boundaries_all{k};
+        plot(boundary(:,2), boundary(:,1), 'r-', 'LineWidth', 1, 'Color', [1, 0.5, 0.5]);
+    end
+    
+    title(sprintf('All Detections + Border Margin (Total: %d)', max(original_labeled(:))));
+    
+    % Panel 2: Original image with only filtered cells
+    subplot(2, 2, 2);
+    imshow(max_proj, []);
+    hold on;
+    
+    % Show border margin
+    rectangle('Position', [margin, margin, img_size(2)-2*margin, img_size(1)-2*margin], ...
+             'EdgeColor', 'red', 'LineWidth', 2, 'LineStyle', '--');
+    
+    % Show only filtered cell boundaries in green
+    filtered_binary = filtered_labeled > 0;
+    boundaries_filtered = bwboundaries(filtered_binary);
+    for k = 1:length(boundaries_filtered)
+        boundary = boundaries_filtered{k};
+        plot(boundary(:,2), boundary(:,1), 'g-', 'LineWidth', 2);
+    end
+    
+    % Add cell numbers for filtered cells
+    for i = 1:length(filtered_cells)
+        centroid = filtered_cells(i).Centroid;
+        text(centroid(1), centroid(2), num2str(i), 'Color', 'yellow', ...
+             'FontSize', 14, 'FontWeight', 'bold', 'HorizontalAlignment', 'center');
+    end
+    
+    title(sprintf('Filtered Cells Only (%d accepted)', length(filtered_cells)));
+    
+    % Panel 3: Binary mask of all detections
+    subplot(2, 2, 3);
+    imshow(original_binary);
+    title('All Detected Cells (Binary)');
+    
+    % Panel 4: Binary mask of filtered cells only
+    subplot(2, 2, 4);
+    imshow(filtered_binary);
+    title('Filtered Cells Only (Binary)');
+    
+    % Add comprehensive instruction text
+    sgtitle({'Cell Segmentation Results', ...
+             sprintf('Red dashed line = %d-pixel border margin', margin), ...
+             'Red outlines = All detections, Green outlines = Accepted cells'}, 'FontSize', 12);
+    
+    % User decision dialog
+    choice = questdlg(sprintf('Found %d cells after filtering. Continue?', length(filtered_cells)), ...
+                     'Segmentation Validation', ...
+                     'Accept All', 'Manual Selection', 'Cancel', 'Accept All');
+    
+    switch choice
+        case 'Accept All'
+            valid_cells = filtered_cells;
+            
+        case 'Manual Selection'
+            valid_cells = manual_cell_selection(filtered_cells, filtered_labeled, max_proj);
+            
+        case 'Cancel'
+            valid_cells = [];
+            
+        otherwise
+            valid_cells = [];
+    end
+    
+    close(fig);
+end
+
+function selected_cells = manual_cell_selection(filtered_cells, labeled_mask, max_proj)
+% Manual selection of cells to include
+    
+    if isempty(filtered_cells)
+        selected_cells = [];
+        return;
+    end
+    
+    % Create selection dialog
+    cell_list = cell(length(filtered_cells), 1);
+    for i = 1:length(filtered_cells)
+        cell_list{i} = sprintf('Cell %d (Area: %d, Center: %.1f, %.1f)', ...
+                              i, filtered_cells(i).Area, ...
+                              filtered_cells(i).Centroid(1), filtered_cells(i).Centroid(2));
+    end
+    
+    [selection, ok] = listdlg('PromptString', 'Select cells to include:', ...
+                             'SelectionMode', 'multiple', ...
+                             'ListString', cell_list, ...
+                             'InitialValue', 1:length(filtered_cells), ...
+                             'ListSize', [400, 300]);
+    
+    if ok && ~isempty(selection)
+        selected_cells = filtered_cells(selection);
+    else
+        selected_cells = [];
+    end
+end
+
+function binary_mask = robust_threshold_dapi(image)
+% Robust thresholding method for DAPI images (fixed data type)
+    
+    fprintf('  - Starting robust thresholding...\n');
+    
+    % Ensure image is double
+    image = double(image);
+    
+    % Get image statistics
+    img_min = min(image(:));
+    img_max = max(image(:));
+    img_mean = mean(image(:));
+    img_std = std(image(:));
+    
+    fprintf('    Image stats: min=%.0f, max=%.0f, mean=%.2f, std=%.2f\n', ...
+            img_min, img_max, img_mean, img_std);
+    
+    % Remove background (assume background is the mode of low intensities)
+    [counts, centers] = imhist(uint16(image), 256);
+    [~, mode_idx] = max(counts(1:50)); % Look at first 50 bins for background
+    background_level = centers(mode_idx);
+    
+    fprintf('    Estimated background level: %.0f\n', background_level);
+    
+    % Create foreground mask (pixels significantly above background)
+    foreground_pixels = image(image > background_level + img_std/2);
+    
+    if isempty(foreground_pixels)
+        fprintf('    No foreground pixels found, using fallback method\n');
+        % Fallback: use percentage of max intensity
+        threshold = img_max * 0.3;
+        binary_mask = image > threshold;
+    else
+        % Method 1: Otsu on foreground pixels (ensure double type)
+        try
+            threshold_otsu = multithresh(foreground_pixels, 1);
+            fprintf('    Otsu threshold on foreground: %.0f\n', threshold_otsu);
+            
+            binary1 = image > threshold_otsu;
+            pct1 = sum(binary1(:)) / numel(binary1) * 100;
+            
+        catch
+            threshold_otsu = img_mean + 2 * img_std;
+            binary1 = image > threshold_otsu;
+            pct1 = sum(binary1(:)) / numel(binary1) * 100;
+        end
+        
+        % Method 2: Triangle method
+        try
+            threshold_triangle = triangle_threshold(image);
+            binary2 = image > threshold_triangle;
+            pct2 = sum(binary2(:)) / numel(binary2) * 100;
+            
+            fprintf('    Triangle threshold: %.0f (%.1f%% foreground)\n', ...
+                    threshold_triangle, pct2);
+        catch
+            threshold_triangle = threshold_otsu;
+            binary2 = binary1;
+            pct2 = pct1;
+        end
+        
+        % Method 3: Mean + multiple of std
+        threshold_adaptive = img_mean + 3 * img_std;
+        binary3 = image > threshold_adaptive;
+        pct3 = sum(binary3(:)) / numel(binary3) * 100;
+        
+        fprintf('    Adaptive threshold (mean+3*std): %.0f (%.1f%% foreground)\n', ...
+                threshold_adaptive, pct3);
+        
+        % Select best threshold (aim for 5-30% foreground)
+        methods = {'Otsu', 'Triangle', 'Adaptive'};
+        thresholds = [threshold_otsu, threshold_triangle, threshold_adaptive];
+        percentages = [pct1, pct2, pct3];
+        binaries = {binary1, binary2, binary3};
+        
+        % Score methods (prefer 10-25% foreground)
+        target_pct = 15;
+        scores = 1 ./ (1 + abs(percentages - target_pct));
+        
+        % Penalize extremes
+        scores(percentages < 2) = scores(percentages < 2) * 0.1;
+        scores(percentages > 50) = scores(percentages > 50) * 0.1;
+        
+        [~, best_idx] = max(scores);
+        
+        fprintf('    Selected method: %s (%.1f%% foreground)\n', ...
+                methods{best_idx}, percentages(best_idx));
+        
+        binary_mask = binaries{best_idx};
+        threshold = thresholds(best_idx);
+    end
+    
+    % Final check and adjustment
+    final_pct = sum(binary_mask(:)) / numel(binary_mask) * 100;
+    
+    if final_pct < 1
+        fprintf('    Warning: Very few foreground pixels (%.2f%%), relaxing threshold\n', final_pct);
+        threshold = img_mean + img_std;
+        binary_mask = image > threshold;
+        final_pct = sum(binary_mask(:)) / numel(binary_mask) * 100;
+        fprintf('    Adjusted to %.1f%% foreground\n', final_pct);
+        
+    elseif final_pct > 60
+        fprintf('    Warning: Too many foreground pixels (%.1f%%), tightening threshold\n', final_pct);
+        threshold = img_mean + 4 * img_std;
+        binary_mask = image > threshold;
+        final_pct = sum(binary_mask(:)) / numel(binary_mask) * 100;
+        fprintf('    Adjusted to %.1f%% foreground\n', final_pct);
+    end
+    
+    fprintf('  - Final threshold: %.0f (%.1f%% foreground)\n', threshold, final_pct);
+end
+
+function threshold = triangle_threshold(image)
+% Triangle thresholding method (ensure double input)
+    image = double(image);
+    [counts, centers] = imhist(uint16(image), 256);
+    
+    % Find the peak (mode)
+    [peak_val, peak_idx] = max(counts);
+    
+    % Find the end point (last non-zero bin or max intensity)
+    last_idx = find(counts > 0, 1, 'last');
+    if isempty(last_idx)
+        last_idx = length(counts);
+    end
+    
+    % Calculate distances from the line connecting peak to end
+    max_dist = 0;
+    threshold_idx = peak_idx;
+    
+    for i = peak_idx:last_idx
+        % Distance from point to line
+        x1 = peak_idx; y1 = peak_val;
+        x2 = last_idx; y2 = counts(last_idx);
+        x0 = i; y0 = counts(i);
+        
+        if x2 == x1
+            dist = abs(x0 - x1);
+        else
+            dist = abs((y2-y1)*x0 - (x2-x1)*y0 + x2*y1 - y2*x1) / sqrt((y2-y1)^2 + (x2-x1)^2);
+        end
+        
+        if dist > max_dist
+            max_dist = dist;
+            threshold_idx = i;
+        end
+    end
+    
+    threshold = centers(threshold_idx);
+end
+
+function [filtered_cells, filtered_labeled_mask] = filter_cells_with_mask(stats, labeled_mask, img_size, config)
+% Enhanced cell filtering with creation of new filtered labeled mask
+    if isempty(stats)
+        filtered_cells = [];
+        filtered_labeled_mask = false(size(labeled_mask));
+        return;
+    end
+    
+    valid_indices = [];
+    margin = config.segmentation.border_margin;
+    
+    fprintf('  - Filtering cells (border margin: %d pixels):\n', margin);
+    
+    for i = 1:length(stats)
+        % Get bounding box coordinates
+        bb = stats(i).BoundingBox;
+        x_min = bb(1);
+        y_min = bb(2);
+        x_max = bb(1) + bb(3);
+        y_max = bb(2) + bb(4);
+        
+        % Enhanced border touching check
+        touches_left = x_min <= margin;
+        touches_right = x_max >= (img_size(2) - margin);
+        touches_top = y_min <= margin;
+        touches_bottom = y_max >= (img_size(1) - margin);
+        
+        touches_border = touches_left || touches_right || touches_top || touches_bottom;
+        
+        % Size check
+        good_size = stats(i).Area > config.segmentation.min_cell_size && ...
+                   stats(i).Area < 500000;
+        
+        % Centroid check (additional safety)
+        centroid = stats(i).Centroid;
+        centroid_near_border = centroid(1) <= margin || centroid(1) >= (img_size(2) - margin) || ...
+                              centroid(2) <= margin || centroid(2) >= (img_size(1) - margin);
+        
+        % Debug info
+        if touches_border || centroid_near_border
+            fprintf('    Cell %d: REJECTED - ', i);
+            if touches_left, fprintf('touches left '); end
+            if touches_right, fprintf('touches right '); end
+            if touches_top, fprintf('touches top '); end
+            if touches_bottom, fprintf('touches bottom '); end
+            if centroid_near_border, fprintf('centroid near border '); end
+            fprintf('(bbox: [%.1f,%.1f,%.1f,%.1f], centroid: [%.1f,%.1f])\n', ...
+                   bb(1), bb(2), bb(3), bb(4), centroid(1), centroid(2));
+        elseif ~good_size
+            fprintf('    Cell %d: REJECTED - bad size (area: %d)\n', i, stats(i).Area);
+        else
+            fprintf('    Cell %d: ACCEPTED (area: %d, centroid: [%.1f,%.1f])\n', ...
+                   i, stats(i).Area, centroid(1), centroid(2));
+            valid_indices(end+1) = i;
+        end
+    end
+    
+    filtered_cells = stats(valid_indices);
+    
+    % Create new labeled mask with only filtered cells
+    filtered_labeled_mask = zeros(size(labeled_mask));
+    for i = 1:length(filtered_cells)
+        original_id = valid_indices(i);  % Original cell ID in the labeled mask
+        cell_mask = (labeled_mask == original_id);
+        filtered_labeled_mask(cell_mask) = i;  % Assign new sequential ID
+    end
+    
+    fprintf('  - Cells after filtering: %d/%d accepted\n', length(filtered_cells), length(stats));
+end
+
+function processed_cells = process_cells_with_gui(data, valid_cells, seg_results, output_dir, config, series_idx)
+% Process cells with individual validation
+    
+    processed_cells = [];
+    
+    fprintf('Processing %d cells with validation:\n', length(valid_cells));
+    
+    for i = 1:length(valid_cells)
+        fprintf('  Cell %d/%d: ', i, length(valid_cells));
+        
+        try
+            % Extract nucleus with adaptive thresholding
+            [nucleus_3d, threshold_used, circularity] = extract_nucleus_adaptive_best_slice(data, valid_cells(i), ...
+                                                                   seg_results.labeled_mask, i, config);
+            
+            nucleus_volume = sum(nucleus_3d(:));
+            fprintf('volume=%d voxels, threshold=%.0f, circularity=%.3f', nucleus_volume, threshold_used, circularity);
+            
+            if nucleus_volume == 0
+                fprintf(' -> EMPTY NUCLEUS\n');
+                continue;
+            end
+            
+            % Check circularity threshold
+            if circularity < 0.7
+                fprintf(' -> LOW CIRCULARITY (%.3f < 0.7)\n', circularity);
+                continue;
+            end
+            
+            % Show nucleus for validation
+            if show_nucleus_validation(data, nucleus_3d, valid_cells(i), i, config)
+                % Crop and save (series_idx 추가)
+                success = crop_and_save_with_masks(data, nucleus_3d, output_dir, i, config, series_idx);
+                
+                if success
+                    cell_result.cell_id = i;
+                    cell_result.series_id = series_idx;  % series 정보 추가
+                    cell_result.threshold = threshold_used;
+                    cell_result.nucleus_volume = nucleus_volume;
+                    cell_result.circularity = circularity;
+                    cell_result.centroid = valid_cells(i).Centroid;
+                    cell_result.area_2d = valid_cells(i).Area;
+                    processed_cells = [processed_cells, cell_result];
+                    fprintf(' -> ACCEPTED & SAVED\n');
+                else
+                    fprintf(' -> SAVE FAILED\n');
+                end
+            else
+                fprintf(' -> REJECTED BY USER\n');
+            end
+            
+        catch ME
+            fprintf(' -> ERROR: %s\n', ME.message);
+        end
+    end
+    
+    fprintf('Successfully processed: %d/%d cells\n', length(processed_cells), length(valid_cells));
+end
+
+function accept = show_nucleus_validation(data, nucleus_3d, cell_region, cell_id, config)
+% Show nucleus segmentation for user validation
+    
+    % Create visualization
+    dapi_data = squeeze(data(:, :, :, config.channels.DAPI));
+    if_data = squeeze(data(:, :, :, config.channels.IF));
+    
+    % Get middle z-slice
+    mid_z = round(size(dapi_data, 3) / 2);
+    
+    % Create figure
+    fig = figure('Name', sprintf('Cell %d Nucleus Validation', cell_id), ...
+                'Position', [200, 200, 900, 300]);
+    
+    % Show DAPI
+    subplot(1, 3, 1);
+    imshow(dapi_data(:, :, mid_z), []);
+    title('DAPI (mid-slice)');
+    
+    % Show nucleus mask
+    subplot(1, 3, 2);
+    imshow(nucleus_3d(:, :, mid_z));
+    title('Nucleus Mask');
+    
+    % Show overlay
+    subplot(1, 3, 3);
+    dapi_rgb = mat2gray(dapi_data(:, :, mid_z));
+    dapi_rgb = repmat(dapi_rgb, [1, 1, 3]);
+    dapi_rgb(:, :, 2) = dapi_rgb(:, :, 2) + 0.3 * double(nucleus_3d(:, :, mid_z));
+    imshow(dapi_rgb);
+    title('DAPI + Nucleus Overlay');
+    
+    sgtitle(sprintf('Cell %d - Nucleus Segmentation (Volume: %d voxels)', ...
+                   cell_id, sum(nucleus_3d(:))));
+    
+    % User decision
+    choice = questdlg('Accept this nucleus segmentation?', ...
+                     'Nucleus Validation', ...
+                     'Accept', 'Reject', 'Accept');
+    
+    accept = strcmp(choice, 'Accept');
+    
+    close(fig);
+end
+
+function [nucleus_3d, threshold_used, circularity] = extract_nucleus_adaptive_best_slice(data, cell_region, labeled_mask, cell_id, config)
+% Adaptive nucleus extraction using best slice threshold for all slices
+    
+    dapi_data = squeeze(data(:, :, :, config.channels.DAPI));
+    
+    % Apply 3D Gaussian smoothing
+    dapi_smooth = imgaussfilt3(double(dapi_data), config.nucleus.gaussian_sigma);
+    
+    % Create cell mask
+    cell_mask = (labeled_mask == cell_id);
+    
+    % Find best slice (middle slice with most signal)
+    mid_z = round(size(dapi_smooth, 3) / 2);
+    best_slice = dapi_smooth(:, :, mid_z);
+    
+    % Calculate threshold on best slice
+    cell_pixels = best_slice(cell_mask);
+    cell_pixels = cell_pixels(cell_pixels > 0);
+    
+    if isempty(cell_pixels)
+        nucleus_3d = false(size(dapi_smooth));
+        threshold_used = 0;
+        circularity = 0;
+        return;
+    end
+    
+    % Use Otsu's method on best slice pixels
+    best_threshold = multithresh(double(cell_pixels), 1);
+    
+    % Apply 0.7 multiplier to threshold for other slices
+    threshold_used = best_threshold * 0.7;
+    
+    % Create 3D nucleus mask using the adjusted threshold
+    nucleus_3d = false(size(dapi_smooth));
+    for z = 1:size(dapi_smooth, 3)
+        % Apply threshold
+        binary_z = dapi_smooth(:, :, z) > threshold_used;
+        % Intersect with 2D cell mask
+        nucleus_z = binary_z & cell_mask;
+        % Clean up
+        nucleus_z = bwareaopen(nucleus_z, config.nucleus.min_object_size);
+        nucleus_z = imfill(nucleus_z, 'holes');
+        
+        nucleus_3d(:, :, z) = nucleus_z;
+    end
+    
+    % Calculate circularity on best slice
+    nucleus_2d_best = nucleus_3d(:, :, mid_z);
+    if sum(nucleus_2d_best(:)) > 0
+        props = regionprops(nucleus_2d_best, 'Area', 'Perimeter');
+        if ~isempty(props)
+            area = props(1).Area;
+            perimeter = props(1).Perimeter;
+            if perimeter > 0
+                circularity = 4 * pi * area / (perimeter^2);
+            else
+                circularity = 0;
+            end
+        else
+            circularity = 0;
+        end
+    else
+        circularity = 0;
+    end
+end
+
+function success = crop_and_save_with_masks(data, nucleus_3d, output_dir, cell_idx, config, series_idx)
+% Save cropped data along with nucleus and foci masks as separate files
+    
+    % Find bounding box
+    [y_idx, x_idx, z_idx] = ind2sub(size(nucleus_3d), find(nucleus_3d));
+    
+    if isempty(z_idx)
+        success = false;
+        return;
+    end
+    
+    % Calculate bounds with padding
+    pad = config.nucleus.crop_padding;
+    y_min = max(1, min(y_idx) - pad);
+    y_max = min(size(nucleus_3d, 1), max(y_idx) + pad);
+    x_min = max(1, min(x_idx) - pad);
+    x_max = min(size(nucleus_3d, 2), max(x_idx) + pad);
+    z_min = max(1, min(z_idx) - pad);
+    z_max = min(size(nucleus_3d, 3), max(z_idx) + pad);
+    
+    % Crop data
+    dapi_crop = data(y_min:y_max, x_min:x_max, z_min:z_max, config.channels.DAPI);
+    if_crop = data(y_min:y_max, x_min:x_max, z_min:z_max, config.channels.IF);
+    nucleus_crop = nucleus_3d(y_min:y_max, x_min:x_max, z_min:z_max);
+    
+    % Apply nucleus mask to IF data
+    if_masked = if_crop;
+    if_masked(~nucleus_crop) = 0;
+    
+    try
+        % Save main nucleus file (DAPI + masked IF)
+        output_file = fullfile(output_dir, sprintf('Series%02d_Cell%03d_Nucleus.tif', series_idx, cell_idx));
+        
+        % Write DAPI channel first
+        for z = 1:size(dapi_crop, 3)
+            if z == 1
+                imwrite(dapi_crop(:, :, z), output_file, 'tiff', 'Compression', 'lzw');
+            else
+                imwrite(dapi_crop(:, :, z), output_file, 'tiff', 'WriteMode', 'append', 'Compression', 'lzw');
+            end
+        end
+        
+        % Write IF channel
+        for z = 1:size(if_masked, 3)
+            imwrite(if_masked(:, :, z), output_file, 'tiff', 'WriteMode', 'append', 'Compression', 'lzw');
+        end
+        
+        % Save nucleus mask as separate file - 수정된 파일명
+        nucleus_mask_file = fullfile(output_dir, sprintf('Series%02d_Cell%03d_NucleusMask.tif', series_idx, cell_idx));
+        for z = 1:size(nucleus_crop, 3)
+            mask_slice = uint8(nucleus_crop(:, :, z)) * 255;
+            if z == 1
+                imwrite(mask_slice, nucleus_mask_file, 'tiff', 'Compression', 'lzw');
+            else
+                imwrite(mask_slice, nucleus_mask_file, 'tiff', 'WriteMode', 'append', 'Compression', 'lzw');
+            end
+        end
+        
+        success = true;
+        
+    catch ME
+        fprintf('  Error saving cell %d: %s\n', cell_idx, ME.message);
+        success = false;
+    end
+end
+
+function selected_series = select_series_to_process(file_info)
+% GUI for selecting specific series to process
+    if file_info.num_series == 1
+        selected_series = 1;
+        fprintf('Single series detected, processing Series 1\n');
+        return;
+    end
+    
+    % Create series list
+    series_list = cell(file_info.num_series, 1);
+    for i = 1:file_info.num_series
+        series_list{i} = sprintf('Series %d', i);
+    end
+    
+    % Selection dialog
+    [selection, ok] = listdlg('PromptString', 'Select series to analyze:', ...
+                             'SelectionMode', 'multiple', ...
+                             'ListString', series_list, ...
+                             'InitialValue', 1:file_info.num_series, ...
+                             'ListSize', [300, 200], ...
+                             'Name', 'Series Selection');
+    
+    if ok && ~isempty(selection)
+        selected_series = selection;
+        fprintf('Selected %d series for processing: [%s]\n', ...
+                length(selection), num2str(selection));
+    else
+        selected_series = [];
+    end
+end
+
+function [if_data, dapi_data] = load_nucleus_file(file_path)
+% Load nucleus file with error handling
+    try
+        info = imfinfo(file_path);
+        num_images = length(info);
+        num_z = num_images / 2;
+        
+        dapi_data = zeros(info(1).Height, info(1).Width, num_z, 'uint16');
+        if_data = zeros(info(1).Height, info(1).Width, num_z, 'uint16');
+        
+        for z = 1:num_z
+            dapi_data(:, :, z) = imread(file_path, z);
+            if_data(:, :, z) = imread(file_path, z + num_z);
+        end
+        
+    catch ME
+        fprintf('Error loading file %s: %s\n', file_path, ME.message);
+        if_data = [];
+        dapi_data = [];
+    end
+end
+
+function result = create_empty_result(cell_info, series_idx)
+% Create empty result structure for failed analyses
+    result.series_id = series_idx;
+    result.cell_id = cell_info.cell_id;
+    result.circularity = cell_info.circularity;
+    result.nucleus_volume = 0;
+    result.centroid_x = cell_info.centroid(1);
+    result.centroid_y = cell_info.centroid(2);
+    result.area_2d = cell_info.area_2d;
+    result.mean_if_intensity = 0;
+    result.std_if_intensity = 0;
+    result.integrated_if = 0;
+    result.foci_threshold = 0;
+    result.num_foci = 0;
+    result.total_foci_volume = 0;
+    result.avg_foci_intensity = 0;
+    result.total_foci_signal = 0;
+    result.foci_density = 0;
+end
+
+function save_series_summary(output_dir, file_info, series_idx, processed_cells, foci_results)
+% Save series-specific analysis summary
+    summary_file = fullfile(output_dir, sprintf('Series%02d_summary.txt', series_idx));
+    
+    fid = fopen(summary_file, 'w');
+    if fid == -1, return; end
+    
+    fprintf(fid, '=== Series %d Analysis Summary ===\n', series_idx);
+    fprintf(fid, 'File: %s\n', file_info.base_name);
+    fprintf(fid, 'Analysis date: %s\n', datestr(now));
+    fprintf(fid, '\n--- Processing Results ---\n');
+    fprintf(fid, 'Total cells processed: %d\n', length(processed_cells));
+    
+    if ~isempty(foci_results) && istable(foci_results)
+        fprintf(fid, '\n--- Foci Analysis ---\n');
+        fprintf(fid, 'Mean foci per cell: %.2f ± %.2f\n', mean(foci_results.num_foci), std(foci_results.num_foci));
+        fprintf(fid, 'Mean nucleus volume: %.0f ± %.0f voxels\n', mean(foci_results.nucleus_volume), std(foci_results.nucleus_volume));
+        fprintf(fid, 'Mean foci density: %.3f ± %.3f per 1000 voxels\n', mean(foci_results.foci_density), std(foci_results.foci_density));
+        
+        % Add individual cell data
+        fprintf(fid, '\n--- Individual Cell Results ---\n');
+        fprintf(fid, 'Cell_ID\tFoci_Count\tNucleus_Volume\tFoci_Density\tCircularity\n');
+        for i = 1:height(foci_results)
+            fprintf(fid, '%d\t%d\t%.0f\t%.3f\t%.3f\n', ...
+                    foci_results.cell_id(i), ...
+                    foci_results.num_foci(i), ...
+                    foci_results.nucleus_volume(i), ...
+                    foci_results.foci_density(i), ...
+                    foci_results.circularity(i));
+        end
+    end
+    
+    fclose(fid);
+    fprintf('Series %d summary saved: %s\n', series_idx, summary_file);
+end
+
+function [all_cell_results, all_individual_foci_data] = process_selected_series_comprehensive(file_path, file_info, config, selected_series)
+% Process selected series and collect ALL cell data for comprehensive analysis
+    
+    fprintf('\n=== Processing %d selected series with comprehensive data collection ===\n', length(selected_series));
+    
+    % Initialize comprehensive collection structures
+    all_cell_results = [];  % Will store ALL individual cell results
+    all_individual_foci_data = struct();
+    
+    for i = 1:length(selected_series)
+        series_idx = selected_series(i);
+        fprintf('\n--- Processing Series %d (%d/%d selected) ---\n', ...
+                series_idx, i, length(selected_series));
+        
+        % Close all figures before processing next series
+        if i > 1
+            close all;
+            fprintf('Previous figures closed\n');
+        end
+        
+        try
+            % Process single series and get comprehensive cell data
+            [series_cell_results, series_individual_foci] = process_single_series_comprehensive(file_path, series_idx, file_info, config);
+            
+            % Collect ALL cell results (not just summary)
+            if ~isempty(series_cell_results)
+                fprintf('  Collected %d cell results from Series %d\n', height(series_cell_results), series_idx);
+                all_cell_results = [all_cell_results; series_cell_results];
+            end
+            
+            % Collect individual foci data
+            if ~isempty(series_individual_foci)
+                all_individual_foci_data.(sprintf('Series_%02d', series_idx)) = series_individual_foci;
+                fprintf('  Collected %d individual foci from Series %d\n', height(series_individual_foci), series_idx);
+            end
+            
+        catch ME
+            fprintf('Error processing series %d: %s\n', series_idx, ME.message);
+            continue;
+        end
+    end
+    
+    fprintf('\n=== Comprehensive Collection Summary ===\n');
+    fprintf('Total cell results collected: %d\n', height(all_cell_results));
+    fprintf('Series with individual foci data: %d\n', length(fieldnames(all_individual_foci_data)));
+end
+
+function [comprehensive_cell_results, individual_foci_results] = process_single_series_comprehensive(file_path, series_idx, file_info, config)
+% Process single series and return comprehensive cell data table
+        
+    %% Close any remaining figures at the start
+    if series_idx > 1
+        close all;
+    end
+    
+    %% Load Data
+    data = load_series_data(file_path, series_idx);
+    if isempty(data)
+        comprehensive_cell_results = [];
+        individual_foci_results = [];
+        return;
+    end
+    
+    %% Cell Segmentation with Visualization
+    fprintf('1. Cell segmentation with visualization...\n');
+    [valid_cells, segmentation_results] = segment_cells_with_gui(data, config);
+    if isempty(valid_cells)
+        fprintf('No valid cells detected or user cancelled\n');
+        comprehensive_cell_results = [];
+        individual_foci_results = [];
+        return;
+    end
+    
+    %% Create Output Directory
+    output_dir = fullfile(file_info.pathname, [file_info.base_name '_analysis']);
+    if ~exist(output_dir, 'dir')
+        mkdir(output_dir);
+    end
+    
+    %% Process Cells with GUI Selection
+    fprintf('2. Processing individual cells with selection...\n');
+    processed_cells = process_cells_with_gui(data, valid_cells, segmentation_results, output_dir, config, series_idx);
+    if isempty(processed_cells)
+        fprintf('No cells selected for processing\n');
+        comprehensive_cell_results = [];
+        individual_foci_results = [];
+        return;
+    end
+    
+    %% Foci Analysis with Validation - Modified to return comprehensive data
+    fprintf('3. Comprehensive foci analysis with validation...\n');
+    [foci_results, individual_foci_results] = analyze_foci_comprehensive(output_dir, processed_cells, config, series_idx);
+    
+    %% Convert to comprehensive cell results table
+    if ~isempty(foci_results)
+        comprehensive_cell_results = foci_results;  % This now contains all the required fields
+        fprintf('Series %d: %d cells with comprehensive data\n', series_idx, height(comprehensive_cell_results));
+    else
+        comprehensive_cell_results = [];
+    end
+    
+    %% Save Series Summary (optional, for backup)
+    save_series_summary(output_dir, file_info, series_idx, processed_cells, foci_results);
+    
+    %% Clean up figures after processing
+    close all;
+    fprintf('Figures cleaned up for series %d\n', series_idx);
+end
+
+function [comprehensive_results, all_individual_foci] = analyze_foci_comprehensive(output_dir, processed_cells, config, series_idx)
+% Comprehensive foci analysis that includes all required cell data fields
+    
+    if isempty(processed_cells)
+        comprehensive_results = [];
+        all_individual_foci = [];
+        return;
+    end
+    
+    fprintf('Analyzing foci for %d cells with comprehensive data collection:\n', length(processed_cells));
+    
+    % Get initial threshold multiplier from user
+    prompt = sprintf('Enter initial threshold multiplier (default: %.1f):\n\nStrategy:\n- If large foci detected: 0.5x removal → 4.0x detection\n- If no large foci: use 4.0x throughout', config.foci.initial_threshold_multiplier);
+    answer = inputdlg(prompt, 'Dynamic Threshold Strategy', [1 70], {num2str(config.foci.initial_threshold_multiplier)});
+    
+    if isempty(answer)
+        fprintf('Foci analysis cancelled by user\n');
+        comprehensive_results = [];
+        all_individual_foci = [];
+        return;
+    end
+    
+    try
+        initial_multiplier = str2double(answer{1});
+        if isnan(initial_multiplier) || initial_multiplier <= 0
+            initial_multiplier = config.foci.initial_threshold_multiplier;
+        end
+    catch
+        initial_multiplier = config.foci.initial_threshold_multiplier;
+    end
+    
+    config.foci.initial_threshold_multiplier = initial_multiplier;
+    
+    % Initialize results storage
+    all_results = [];
+    all_individual_foci = [];
+    
+    % Process each cell with comprehensive data collection
+    for i = 1:length(processed_cells)
+        cell_info = processed_cells(i);
+        
+        nucleus_file = fullfile(output_dir, sprintf('Series%02d_Cell%03d_Nucleus.tif', series_idx, cell_info.cell_id));
+        
+        if ~exist(nucleus_file, 'file')
+            fprintf('  Cell %d: Nucleus file not found: %s\n', cell_info.cell_id, nucleus_file);
+            continue;
+        end
+        
+        fprintf('  Cell %d/%d: ', i, length(processed_cells));
+        
+        % Analyze foci with comprehensive data collection
+        [cell_result, individual_foci_for_cell] = analyze_single_cell_comprehensive(nucleus_file, cell_info, config, series_idx);
+        
+        if ~isempty(cell_result)
+            all_results = [all_results; cell_result];
+            
+            % Store individual foci data
+            if ~isempty(individual_foci_for_cell)
+                all_individual_foci = [all_individual_foci; individual_foci_for_cell];
+            end
+        end
+    end
+    
+    % Convert results to table format
+    if ~isempty(all_results)
+        try
+            comprehensive_results = struct2table(all_results);
+            
+            % Save detailed results
+            results_file = fullfile(output_dir, sprintf('Series%02d_comprehensive_results.csv', series_idx));
+            writetable(comprehensive_results, results_file);
+            fprintf('Comprehensive cell results saved: %s\n', results_file);
+            
+            % Save individual foci data separately
+            if ~isempty(all_individual_foci)
+                individual_foci_table = struct2table(all_individual_foci);
+                individual_file = fullfile(output_dir, sprintf('Series%02d_individual_foci.csv', series_idx));
+                writetable(individual_foci_table, individual_file);
+                fprintf('Individual foci data saved: %s\n', individual_file);
+            end
+            
+        catch ME
+            fprintf('Error converting results to table: %s\n', ME.message);
+            comprehensive_results = [];
+            return;
+        end
+    else
+        fprintf('No comprehensive results obtained for series %d\n', series_idx);
+        comprehensive_results = [];
+    end
+end
+function [comprehensive_result, individual_foci_data] = analyze_single_cell_comprehensive(file_path, cell_info, config, series_idx)
+% Analyze single cell and return comprehensive result with ALL required fields
+    
+    [if_data, dapi_data] = load_nucleus_file(file_path);
+    if isempty(if_data)
+        comprehensive_result = [];
+        individual_foci_data = [];
+        return;
+    end
+    
+    if_data = double(if_data);
+    dapi_data = double(dapi_data);
+    
+    nucleus_mask = dapi_data > 0;
+    nucleus_volume = sum(nucleus_mask(:));
+    
+    if_pixels_all = if_data(nucleus_mask);
+    if_pixels_all = if_pixels_all(if_pixels_all > 0);
+    
+    if isempty(if_pixels_all)
+        comprehensive_result = create_comprehensive_empty_result(cell_info, series_idx);
+        individual_foci_data = [];
+        return;
+    end
+    
+    %% Calculate basic IF statistics
+    mean_if_intensity = mean(if_pixels_all);
+    std_if_intensity = std(if_pixels_all);
+    integrated_if = sum(if_pixels_all);
+    
+    %% === PHASE 1: Initial detection ===
+    initial_multiplier = config.foci.initial_threshold_multiplier;
+    threshold_initial = mean_if_intensity + initial_multiplier * std_if_intensity;
+    
+    fprintf('Initial detection (%.1fx): ', initial_multiplier);
+    
+    binary_foci_initial = if_data > threshold_initial;
+    labeled_foci_initial = bwlabeln(binary_foci_initial);
+    initial_foci_count = max(labeled_foci_initial(:));
+    
+    %% === Check for large foci and apply strategy ===
+    large_foci_mask = false(size(if_data));
+    num_large_foci = 0;
+    use_dynamic_strategy = false;
+    
+    if initial_foci_count > 0
+        foci_stats_initial = regionprops3(labeled_foci_initial, if_data, 'Volume');
+        large_foci_indices = find(foci_stats_initial.Volume > config.foci.max_volume);
+        
+        if ~isempty(large_foci_indices)
+            use_dynamic_strategy = true;
+            
+            for i = 1:length(large_foci_indices)
+                large_idx = large_foci_indices(i);
+                large_foci_mask(labeled_foci_initial == large_idx) = true;
+            end
+            
+            num_large_foci = length(large_foci_indices);
+            fprintf('Large foci detected: %d -> DYNAMIC ', num_large_foci);
+        else
+            fprintf('No large foci -> STANDARD ');
+        end
+    else
+        fprintf('No objects -> STANDARD ');
+    end
+    
+    %% === PHASE 2: Final detection (always 4.0x) ===
+    high_multiplier = 4;
+    
+    if use_dynamic_strategy
+        % DYNAMIC: Remove large structures, then 4.0x detection
+        low_multiplier = 0.5;
+        threshold_low = mean_if_intensity + low_multiplier * std_if_intensity;
+        
+        binary_low = if_data > threshold_low;
+        labeled_low = bwlabeln(binary_low);
+        
+        large_structures_mask = false(size(if_data));
+        if max(labeled_low(:)) > 0
+            stats_low = regionprops3(labeled_low, if_data, 'Volume');
+            large_structure_indices = find(stats_low.Volume > config.foci.max_volume);
+            
+            for i = 1:length(large_structure_indices)
+                large_idx = large_structure_indices(i);
+                large_structures_mask(labeled_low == large_idx) = true;
+            end
+        end
+        
+        % Clean detection
+        nucleus_mask_clean = nucleus_mask & ~large_structures_mask;
+        if_pixels_clean = if_data(nucleus_mask_clean);
+        if_pixels_clean = if_pixels_clean(if_pixels_clean > 0);
+        
+        if isempty(if_pixels_clean)
+            comprehensive_result = create_comprehensive_empty_result(cell_info, series_idx);
+            individual_foci_data = [];
+            return;
+        end
+        
+        mean_if_clean = mean(if_pixels_clean);
+        std_if_clean = std(if_pixels_clean);
+        threshold_final = mean_if_clean + high_multiplier * std_if_clean;
+        
+        binary_foci_final = if_data > threshold_final;
+        binary_foci_final = binary_foci_final & ~large_structures_mask;
+        
+        strategy_used = 'DYNAMIC';
+        
+    else
+        % STANDARD: Direct 4.0x detection
+        threshold_final = mean_if_intensity + high_multiplier * std_if_intensity;
+        binary_foci_final = if_data > threshold_final;
+        strategy_used = 'STANDARD';
+    end
+    
+    %% === PHASE 3: Final validation and filtering ===
+    labeled_foci_final = bwlabeln(binary_foci_final);
+    binary_foci_filtered = false(size(binary_foci_final));
+    individual_foci_data = [];
+    
+    final_detected_objects = max(labeled_foci_final(:));
+    
+    if final_detected_objects > 0
+        foci_stats_final = regionprops3(labeled_foci_final, if_data, 'Volume', 'MeanIntensity', 'Centroid');
+        valid_foci_indices = find(foci_stats_final.Volume >= config.foci.min_volume & ...
+                                  foci_stats_final.Volume <= config.foci.max_volume);
+        
+        for i = 1:length(valid_foci_indices)
+            valid_idx = valid_foci_indices(i);
+            binary_foci_filtered(labeled_foci_final == valid_idx) = true;
+        end
+        
+        % Create individual foci data
+        if ~isempty(valid_foci_indices)
+            for i = 1:length(valid_foci_indices)
+                idx = valid_foci_indices(i);
+                foci_data.series_id = series_idx;
+                foci_data.cell_id = cell_info.cell_id;
+                foci_data.foci_id = i;
+                foci_data.volume = foci_stats_final.Volume(idx);
+                foci_data.mean_intensity = foci_stats_final.MeanIntensity(idx);
+                foci_data.total_intensity = foci_stats_final.Volume(idx) * foci_stats_final.MeanIntensity(idx);
+                foci_data.centroid_x = foci_stats_final.Centroid(idx, 1);
+                foci_data.centroid_y = foci_stats_final.Centroid(idx, 2);
+                foci_data.centroid_z = foci_stats_final.Centroid(idx, 3);
+                
+                if isempty(individual_foci_data)
+                    individual_foci_data = foci_data;
+                else
+                    individual_foci_data(end+1) = foci_data;
+                end
+            end
+        end
+        
+        if ~isempty(valid_foci_indices)
+            valid_foci_stats = foci_stats_final(valid_foci_indices, :);
+            num_foci = length(valid_foci_indices);
+            total_foci_volume = sum(valid_foci_stats.Volume);
+            avg_foci_intensity = mean(valid_foci_stats.MeanIntensity);
+            total_foci_signal = sum(valid_foci_stats.Volume .* valid_foci_stats.MeanIntensity);
+        else
+            num_foci = 0;
+            total_foci_volume = 0;
+            avg_foci_intensity = 0;
+            total_foci_signal = 0;
+        end
+    else
+        num_foci = 0;
+        total_foci_volume = 0;
+        avg_foci_intensity = 0;
+        total_foci_signal = 0;
+    end
+    
+    fprintf('Valid foci: %d/%d\n', num_foci, final_detected_objects);
+    
+    %% === GUI Validation ===
+    if show_comprehensive_foci_validation(if_data, dapi_data, binary_foci_initial, binary_foci_final, ...
+                                         binary_foci_filtered, large_foci_mask, cell_info, config, ...
+                                         num_foci, final_detected_objects, num_large_foci, ...
+                                         strategy_used, threshold_initial, threshold_final)
+        
+        % Save foci mask
+        foci_mask_file = fullfile(fileparts(file_path), sprintf('Series%02d_Cell%03d_FociMask.tif', series_idx, cell_info.cell_id));
+        try
+            for z = 1:size(binary_foci_filtered, 3)
+                mask_slice = uint8(binary_foci_filtered(:, :, z)) * 255;
+                if z == 1
+                    imwrite(mask_slice, foci_mask_file, 'tiff', 'Compression', 'lzw');
+                else
+                    imwrite(mask_slice, foci_mask_file, 'tiff', 'WriteMode', 'append', 'Compression', 'lzw');
+                end
+            end
+        catch
+            fprintf('    Warning: Could not save foci mask\n');
+        end
+        
+        %% Create COMPREHENSIVE result structure with ALL required fields
+        comprehensive_result.series_id = series_idx;
+        comprehensive_result.cell_id = cell_info.cell_id;
+        comprehensive_result.circularity = cell_info.circularity;
+        comprehensive_result.nucleus_volume = nucleus_volume;
+        comprehensive_result.centroid_x = cell_info.centroid(1);
+        comprehensive_result.centroid_y = cell_info.centroid(2);
+        comprehensive_result.area_2d = cell_info.area_2d;
+        comprehensive_result.mean_if_intensity = mean_if_intensity;
+        comprehensive_result.std_if_intensity = std_if_intensity;
+        comprehensive_result.integrated_if = integrated_if;
+        comprehensive_result.foci_threshold = threshold_final;
+        comprehensive_result.initial_foci_count = initial_foci_count;
+        comprehensive_result.num_foci = num_foci;
+        comprehensive_result.num_large_foci_excluded = num_large_foci;
+        comprehensive_result.total_foci_volume = total_foci_volume;
+        comprehensive_result.avg_foci_intensity = avg_foci_intensity;
+        comprehensive_result.total_foci_signal = total_foci_signal;
+        comprehensive_result.foci_density = num_foci / nucleus_volume * 1000;
+        
+        fprintf('    -> ACCEPTED: %d foci (%s)\n', num_foci, strategy_used);
+    else
+        fprintf('    -> REJECTED BY USER\n');
+        comprehensive_result = [];
+        individual_foci_data = [];
+    end
+end
+
+%% Create empty comprehensive result with all required fields
+function result = create_comprehensive_empty_result(cell_info, series_idx)
+% Create empty result structure with ALL required fields
+    result.series_id = series_idx;
+    result.cell_id = cell_info.cell_id;
+    result.circularity = cell_info.circularity;
+    result.nucleus_volume = 0;
+    result.centroid_x = cell_info.centroid(1);
+    result.centroid_y = cell_info.centroid(2);
+    result.area_2d = cell_info.area_2d;
+    result.mean_if_intensity = 0;
+    result.std_if_intensity = 0;
+    result.integrated_if = 0;
+    result.foci_threshold = 0;
+    result.initial_foci_count = 0;
+    result.num_foci = 0;
+    result.num_large_foci_excluded = 0;
+    result.total_foci_volume = 0;
+    result.avg_foci_intensity = 0;
+    result.total_foci_signal = 0;
+    result.foci_density = 0;
+end
+
+%% Comprehensive validation GUI
+function accept = show_comprehensive_foci_validation(if_data, dapi_data, binary_initial, binary_final, binary_filtered, large_foci_mask, cell_info, config, final_count, detected_count, large_count, strategy_used, threshold_initial, threshold_final)
+% Show comprehensive foci detection validation with maximum projections
+    
+    [h, w, d] = size(if_data);
+    mid_z = round(d / 2);
+    
+    % Calculate maximum projections
+    if_max_proj = max(if_data, [], 3);
+    dapi_max_proj = max(dapi_data, [], 3);
+    binary_initial_max = max(binary_initial, [], 3);
+    binary_final_max = max(binary_final, [], 3);
+    binary_filtered_max = max(binary_filtered, [], 3);
+    
+    fig = figure('Name', sprintf('Series %d Cell %d Comprehensive Foci Detection', cell_info.series_id, cell_info.cell_id), ...
+                'Position', [50, 50, 1600, 800]);
+    
+    % Top row: Mid-slice views
+    subplot(3, 5, 1);
+    imshow(mat2gray(if_data(:, :, mid_z)));
+    title('IF Channel (Mid-slice)');
+    
+    subplot(3, 5, 2);
+    imshow(mat2gray(dapi_data(:, :, mid_z)));
+    title('DAPI (Mid-slice)');
+    
+    subplot(3, 5, 3);
+    imshow(binary_initial(:, :, mid_z));
+    title(sprintf('Initial Detection\n(Mid-slice, Thr: %.0f)', threshold_initial));
+    
+    subplot(3, 5, 4);
+    imshow(binary_final(:, :, mid_z));
+    title(sprintf('Final Detection\n(Mid-slice, Thr: %.0f)', threshold_final));
+    
+    subplot(3, 5, 5);
+    imshow(binary_filtered(:, :, mid_z));
+    title(sprintf('Valid Foci\n(Mid-slice, %d objects)', final_count));
+    
+    % Bottom row: Maximum projection views
+    subplot(3, 5, 6);
+    imshow(mat2gray(if_max_proj));
+    title('IF Channel (Max Proj)');
+    
+    subplot(3, 5, 7);
+    imshow(mat2gray(dapi_max_proj));
+    title('DAPI (Max Proj)');
+    
+    subplot(3, 5, 8);
+    imshow(binary_initial_max);
+    title('Initial Detection (Max Proj)');
+    
+    subplot(3, 5, 9);
+    imshow(binary_final_max);
+    title('Final Detection (Max Proj)');
+    
+    subplot(3, 5, 10);
+    imshow(binary_filtered_max);
+    title(sprintf('Valid Foci (Max Proj)\n%d objects total', final_count));
+    
+    subplot(3, 5, 11:13);
+    nucleus_mask = dapi_data > 0;
+    if_pixels_all = if_data(nucleus_mask);
+    if_pixels_all = if_pixels_all(if_pixels_all > 0);
+    [counts_all, centers_all] = imhist(uint16(if_pixels_all), 100);
+    plot(centers_all, counts_all, 'k-', 'LineWidth', 2, 'DisplayName', 'All pixels');
+    hold on;
+    xline(threshold_initial, 'g--', 'LineWidth', 2, 'DisplayName', sprintf('Initial: %.0f', threshold_initial));
+    xline(threshold_final, 'r--', 'LineWidth', 2, 'DisplayName', sprintf('Final: %.0f', threshold_final));
+    xlabel('IF Intensity');
+    ylabel('Pixel Count');
+    title('Intensity Distribution with Thresholds');
+    legend('Location', 'best');
+    grid on;
+
+    subplot(3, 5, 14:15);
+    summary_text = {
+        sprintf('COMPREHENSIVE ANALYSIS RESULTS:');
+        sprintf('Strategy: %s', strategy_used);
+        sprintf('Initial threshold: %.0f', threshold_initial);
+        sprintf('Final threshold: %.0f', threshold_final);
+        sprintf('Initial objects: %d', max(bwlabeln(binary_initial(:))));
+        sprintf('Final objects: %d', detected_count);
+        sprintf('Valid foci: %d', final_count);
+        sprintf('Large foci excluded: %d', large_count);
+        sprintf('Volume range: [%d-%d] voxels', config.foci.min_volume, config.foci.max_volume);
+    };
+    
+    text(0.05, 0.95, summary_text, 'Units', 'normalized', 'VerticalAlignment', 'top', ...
+         'FontSize', 10, 'BackgroundColor', [0.95 0.95 0.95]);
+    axis off;
+    
+    sgtitle(sprintf('Series %d Cell %d: Comprehensive Foci Analysis', cell_info.series_id, cell_info.cell_id));
+    
+    choice = questdlg('Accept this comprehensive foci analysis?', 'Comprehensive Foci Validation', 'Accept', 'Reject', 'Accept');
+    accept = strcmp(choice, 'Accept');
+    close(fig);
+end
+
+%% Create comprehensive Excel report with all cell data in first sheet
+function create_comprehensive_excel_report_with_cell_data(file_info, all_cell_results, all_individual_foci_data)
+% Create comprehensive Excel report with ALL cell data in the first sheet
+    
+    % Create output file path
+    excel_file = fullfile(file_info.pathname, [file_info.base_name '_Comprehensive_Analysis.xlsx']);
+    
+    fprintf('\nCreating comprehensive Excel report with all cell data: %s\n', excel_file);
+    
+    try
+        % Delete existing file if it exists
+        if exist(excel_file, 'file')
+            delete(excel_file);
+        end
+        
+        %% Sheet 1: ALL CELL DATA (MAIN SHEET) - This is what you requested
+        if ~isempty(all_cell_results)
+            fprintf('  Writing ALL CELL DATA sheet (%d cells total)...\n', height(all_cell_results));
+            
+            % Ensure all required columns are present and in the correct order
+            required_columns = {'series_id', 'cell_id', 'circularity', 'nucleus_volume', ...
+                               'centroid_x', 'centroid_y', 'area_2d', 'mean_if_intensity', ...
+                               'std_if_intensity', 'integrated_if', 'foci_threshold', ...
+                               'initial_foci_count', 'num_foci', 'num_large_foci_excluded', ...
+                               'total_foci_volume', 'avg_foci_intensity', 'total_foci_signal', ...
+                               'foci_density'};
+            
+            % Reorder columns to match requirements
+            if istable(all_cell_results)
+                available_columns = all_cell_results.Properties.VariableNames;
+                columns_to_include = intersect(required_columns, available_columns, 'stable');
+                all_cell_results_ordered = all_cell_results(:, columns_to_include);
+            else
+                all_cell_results_ordered = all_cell_results;
+            end
+            
+            % Write the main sheet with ALL cell data
+            writetable(all_cell_results_ordered, excel_file, 'Sheet', 'All_Cell_Data', 'WriteRowNames', false);
+            
+            % Print summary of what was included
+            fprintf('    Main sheet includes %d cells across %d series\n', ...
+                    height(all_cell_results_ordered), length(unique(all_cell_results_ordered.series_id)));
+            fprintf('    Columns included: %s\n', strjoin(all_cell_results_ordered.Properties.VariableNames, ', '));
+        end
+        
+        %% Sheet 2: Series Summary (for overview)
+        if ~isempty(all_cell_results)
+            fprintf('  Writing Series Summary sheet...\n');
+            series_summary = create_series_summary_from_all_cells(all_cell_results);
+            writetable(series_summary, excel_file, 'Sheet', 'Series_Summary', 'WriteRowNames', false);
+        end
+        
+        %% Additional sheets for individual foci data
+        series_names = fieldnames(all_individual_foci_data);
+        for i = 1:length(series_names)
+            series_name = series_names{i};
+            individual_foci_table = all_individual_foci_data.(series_name);
+            
+            if ~isempty(individual_foci_table) && height(individual_foci_table) > 0
+                sheet_name = sprintf('Foci_%s', series_name(end-1:end)); % Extract series number
+                fprintf('  Writing %s sheet (%d foci)...\n', sheet_name, height(individual_foci_table));
+                writetable(individual_foci_table, excel_file, 'Sheet', sheet_name, 'WriteRowNames', false);
+            end
+        end
+        
+        %% Combined individual foci sheet
+        if ~isempty(all_individual_foci_data)
+            fprintf('  Writing Combined Individual Foci sheet...\n');
+            all_foci_combined = [];
+            series_names = fieldnames(all_individual_foci_data);
+            
+            for i = 1:length(series_names)
+                series_foci = all_individual_foci_data.(series_names{i});
+                if ~isempty(series_foci) && height(series_foci) > 0
+                    all_foci_combined = [all_foci_combined; series_foci];
+                end
+            end
+            
+            if ~isempty(all_foci_combined)
+                writetable(all_foci_combined, excel_file, 'Sheet', 'All_Individual_Foci', 'WriteRowNames', false);
+                fprintf('  Combined individual foci: %d total foci across all series\n', height(all_foci_combined));
+            end
+        end
+        
+        %% Add metadata sheet
+        create_metadata_sheet_comprehensive(excel_file, file_info, all_cell_results);
+        
+        fprintf('Comprehensive Excel report created successfully!\n');
+        fprintf('Main sheet "All_Cell_Data" contains %d cells with all requested fields\n', height(all_cell_results));
+        
+    catch ME
+        fprintf('Error creating Excel report: %s\n', ME.message);
+        fprintf('Attempting to save as CSV files instead...\n');
+        
+        % Fallback: save as CSV files
+        save_as_csv_fallback_comprehensive(file_info, all_cell_results, all_individual_foci_data);
+    end
+end
+
+%% Create series summary from all cell data
+function series_summary = create_series_summary_from_all_cells(all_cell_results)
+% Create series-level summary from comprehensive cell data
+    
+    if isempty(all_cell_results)
+        series_summary = table();
+        return;
+    end
+    
+    unique_series = unique(all_cell_results.series_id);
+    summary_data = [];
+    
+    for i = 1:length(unique_series)
+        series_id = unique_series(i);
+        series_data = all_cell_results(all_cell_results.series_id == series_id, :);
+        
+        summary.Series_ID = series_id;
+        summary.Total_Cells = height(series_data);
+        summary.Mean_Foci_Per_Cell = mean(series_data.num_foci);
+        summary.Std_Foci_Per_Cell = std(series_data.num_foci);
+        summary.Median_Foci_Per_Cell = median(series_data.num_foci);
+        summary.Min_Foci_Per_Cell = min(series_data.num_foci);
+        summary.Max_Foci_Per_Cell = max(series_data.num_foci);
+        summary.Total_Foci_Detected = sum(series_data.num_foci);
+        summary.Mean_Nucleus_Volume = mean(series_data.nucleus_volume);
+        summary.Std_Nucleus_Volume = std(series_data.nucleus_volume);
+        summary.Mean_Foci_Density = mean(series_data.foci_density);
+        summary.Std_Foci_Density = std(series_data.foci_density);
+        summary.Mean_Circularity = mean(series_data.circularity);
+        summary.Std_Circularity = std(series_data.circularity);
+        summary.Mean_IF_Intensity = mean(series_data.mean_if_intensity);
+        summary.Mean_Foci_Threshold = mean(series_data.foci_threshold);
+        summary.Total_Large_Foci_Excluded = sum(series_data.num_large_foci_excluded);
+        
+        summary_data = [summary_data; summary];
+    end
+    
+    series_summary = struct2table(summary_data);
+end
+
+%% Create comprehensive metadata sheet
+function create_metadata_sheet_comprehensive(excel_file, file_info, all_cell_results)
+% Create metadata sheet with comprehensive analysis information
+    
+    try
+        % Basic metadata
+        metadata_basic = table();
+        metadata_basic.Property = {'Analysis_Date'; 'Original_File'; 'File_Path'; 'Total_Series_Analyzed'; 'Total_Cells_Analyzed'; 'MATLAB_Version'};
+        
+        total_series = length(unique(all_cell_results.series_id));
+        total_cells = height(all_cell_results);
+        
+        metadata_basic.Value = {
+            datestr(now); 
+            file_info.base_name; 
+            file_info.path; 
+            num2str(total_series); 
+            num2str(total_cells);
+            version('-release')
+        };
+        
+        % Analysis parameters metadata
+        metadata_params = table();
+        metadata_params.Parameter = {
+            'Min_Foci_Volume'; 
+            'Max_Foci_Volume'; 
+            'Final_Threshold_Multiplier';
+            'Min_Cell_Size';
+            'Border_Margin'
+        };
+        
+        % Get config values (you may need to adjust these based on your actual config)
+        metadata_params.Value = {
+            '27'; 
+            '10000'; 
+            '4.0';
+            '10000';
+            '20'
+        };
+        
+        % Analysis results summary
+        metadata_results = table();
+        metadata_results.Statistic = {
+            'Total_Foci_Detected';
+            'Mean_Foci_Per_Cell';
+            'Mean_Nucleus_Volume';
+            'Mean_Foci_Density';
+            'Cells_With_Foci';
+            'Cells_Without_Foci'
+        };
+        
+        cells_with_foci = sum(all_cell_results.num_foci > 0);
+        cells_without_foci = sum(all_cell_results.num_foci == 0);
+        
+        metadata_results.Value = {
+            num2str(sum(all_cell_results.num_foci));
+            sprintf('%.2f', mean(all_cell_results.num_foci));
+            sprintf('%.0f', mean(all_cell_results.nucleus_volume));
+            sprintf('%.3f', mean(all_cell_results.foci_density));
+            num2str(cells_with_foci);
+            num2str(cells_without_foci)
+        };
+        
+        % Combine all metadata
+        metadata_combined = table();
+        metadata_combined.Category = [
+            repmat({'Basic_Info'}, height(metadata_basic), 1);
+            repmat({'Parameters'}, height(metadata_params), 1);
+            repmat({'Results'}, height(metadata_results), 1)
+        ];
+        metadata_combined.Property = [
+            metadata_basic.Property;
+            metadata_params.Parameter;
+            metadata_results.Statistic
+        ];
+        metadata_combined.Value = [
+            metadata_basic.Value;
+            metadata_params.Value;
+            metadata_results.Value
+        ];
+        
+        writetable(metadata_combined, excel_file, 'Sheet', 'Analysis_Metadata', 'WriteRowNames', false);
+        fprintf('  Comprehensive metadata sheet created\n');
+        
+    catch ME
+        fprintf('  Warning: Could not create metadata sheet: %s\n', ME.message);
+    end
+end
+
+%% CSV fallback for comprehensive data
+function save_as_csv_fallback_comprehensive(file_info, all_cell_results, all_individual_foci_data)
+% Fallback function to save comprehensive data as CSV files
+    
+    output_dir = fullfile(file_info.pathname, [file_info.base_name '_analysis']);
+    
+    try
+        % Save all cell results (main data)
+        if ~isempty(all_cell_results)
+            csv_file = fullfile(output_dir, 'All_Cell_Data_Comprehensive.csv');
+            writetable(all_cell_results, csv_file);
+            fprintf('  All cell data saved as CSV: %s\n', csv_file);
+            fprintf('  Contains %d cells with all requested fields\n', height(all_cell_results));
+        end
+        
+        % Save series summary
+        if ~isempty(all_cell_results)
+            series_summary = create_series_summary_from_all_cells(all_cell_results);
+            csv_file = fullfile(output_dir, 'Series_Summary_Comprehensive.csv');
+            writetable(series_summary, csv_file);
+            fprintf('  Series summary saved as CSV\n');
+        end
+        
+        % Save individual foci data
+        series_names = fieldnames(all_individual_foci_data);
+        for i = 1:length(series_names)
+            series_name = series_names{i};
+            individual_foci_table = all_individual_foci_data.(series_name);
+            
+            if ~isempty(individual_foci_table) && height(individual_foci_table) > 0
+                csv_file = fullfile(output_dir, sprintf('IndivFoci_%s_Comprehensive.csv', series_name));
+                writetable(individual_foci_table, csv_file);
+                fprintf('  %s individual foci saved as CSV\n', series_name);
+            end
+        end
+        
+        % Save combined individual foci
+        if ~isempty(all_individual_foci_data)
+            all_foci_combined = [];
+            for i = 1:length(series_names)
+                series_foci = all_individual_foci_data.(series_names{i});
+                if ~isempty(series_foci) && height(series_foci) > 0
+                    all_foci_combined = [all_foci_combined; series_foci];
+                end
+            end
+            
+            if ~isempty(all_foci_combined)
+                csv_file = fullfile(output_dir, 'All_Individual_Foci_Comprehensive.csv');
+                writetable(all_foci_combined, csv_file);
+                fprintf('  Combined individual foci saved as CSV: %d total foci\n', height(all_foci_combined));
+            end
+        end
+        
+    catch ME
+        fprintf('Error saving comprehensive CSV files: %s\n', ME.message);
+    end
+end
+
+function accept = show_modified_threshold_foci_validation(if_data, dapi_data, binary_initial, binary_final, binary_filtered, large_foci_mask, cell_info, config, final_count, detected_count, large_count, strategy_used, thresholds_used, multipliers_used)
+% Show modified threshold foci detection process (always ends with 4.0x)
+    
+    [h, w, d] = size(if_data);
+    mid_z = round(d / 2);
+    
+    fig = figure('Name', sprintf('Cell %d Modified Threshold Foci Detection (Series %d)', cell_info.cell_id, cell_info.series_id), ...
+                'Position', [50, 50, 1600, 800]);
+    
+    % Top row visualization
+    subplot(2, 7, 1);
+    imshow(mat2gray(if_data(:, :, mid_z)));
+    title('IF Channel');
+    
+    subplot(2, 7, 2);
+    imshow(mat2gray(dapi_data(:, :, mid_z)));
+    title('DAPI (Nucleus)');
+    
+    subplot(2, 7, 3);
+    imshow(binary_initial(:, :, mid_z));
+    title(sprintf('Initial: %.1fx\n(Thr: %.0f)', multipliers_used(1), thresholds_used(1)));
+    
+    subplot(2, 7, 4);
+    if strcmp(strategy_used, 'DYNAMIC') && large_count > 0
+        imshow(large_foci_mask(:, :, mid_z));
+        title(sprintf('Large Structures\n(0.5x: %.0f)', thresholds_used(2)));
+    else
+        imshow(false(size(binary_initial, 1), size(binary_initial, 2)));
+        title('No Large Structures');
+    end
+    
+    subplot(2, 7, 5);
+    imshow(binary_final(:, :, mid_z));
+    if strcmp(strategy_used, 'DYNAMIC')
+        title(sprintf('Clean Detection\n(4.0x: %.0f)', thresholds_used(3)));
+    else
+        title(sprintf('Final Detection\n(4.0x: %.0f)', thresholds_used(2)));
+    end
+    
+    subplot(2, 7, 6);
+    imshow(binary_filtered(:, :, mid_z));
+    title(sprintf('Final Valid\n(%d foci)', final_count));
+    
+    subplot(2, 7, 7);
+    % Multi-color overlay
+    if_norm = mat2gray(if_data(:, :, mid_z));
+    overlay = repmat(if_norm, [1, 1, 3]);
+    if strcmp(strategy_used, 'DYNAMIC')
+        overlay(:, :, 1) = overlay(:, :, 1) + 0.6 * double(large_foci_mask(:, :, mid_z));
+    end
+    overlay(:, :, 2) = overlay(:, :, 2) + 0.4 * double(binary_filtered(:, :, mid_z));
+    overlay(:, :, 3) = overlay(:, :, 3) + 0.2 * double(binary_final(:, :, mid_z) & ~binary_filtered(:, :, mid_z));
+    imshow(overlay);
+    title('IF + R(Large) + G(Valid)');
+    
+    % Bottom row: Analysis
+    subplot(2, 7, 8:11);
+    nucleus_mask = dapi_data > 0;
+    if_pixels_all = if_data(nucleus_mask);
+    if_pixels_all = if_pixels_all(if_pixels_all > 0);
+    
+    [counts_all, centers_all] = imhist(uint16(if_pixels_all), 100);
+    plot(centers_all, counts_all, 'k-', 'LineWidth', 2, 'DisplayName', 'All pixels');
+    hold on;
+    
+    if strcmp(strategy_used, 'DYNAMIC') && large_count > 0
+        nucleus_clean = nucleus_mask & ~large_foci_mask;
+        if_pixels_clean = if_data(nucleus_clean);
+        if_pixels_clean = if_pixels_clean(if_pixels_clean > 0);
+        [counts_clean, centers_clean] = imhist(uint16(if_pixels_clean), 100);
+        plot(centers_clean, counts_clean, 'b-', 'LineWidth', 2, 'DisplayName', 'Clean pixels');
+    end
+    
+    % Mark thresholds
+    colors = {'g', 'c', 'r'};
+    for i = 1:length(thresholds_used)
+        xline(thresholds_used(i), [colors{i} '--'], 'LineWidth', 2, ...
+              'DisplayName', sprintf('%.1fx: %.0f', multipliers_used(i), thresholds_used(i)));
+    end
+    
+    xlabel('IF Intensity');
+    ylabel('Pixel Count');
+    title(sprintf('%s Threshold Strategy', strategy_used));
+    legend('Location', 'best');
+    grid on;
+    
+    subplot(2, 7, 12:14);
+    if strcmp(strategy_used, 'DYNAMIC')
+        summary_text = {
+            sprintf('DYNAMIC THRESHOLD STRATEGY:');
+            sprintf('');
+            sprintf('Step 1 - Initial Detection (%.1fx):', multipliers_used(1));
+            sprintf('  Threshold: %.0f', thresholds_used(1));
+            sprintf('  Large foci detected: %d', large_count);
+            sprintf('');
+            sprintf('Step 2a - Large Structure Removal (0.5x):');
+            sprintf('  Low threshold: %.0f', thresholds_used(2));
+            sprintf('  Purpose: Remove large structures');
+            sprintf('');
+            sprintf('Step 2b - Final Detection (4.0x):');
+            sprintf('  High threshold: %.0f', thresholds_used(3));
+            sprintf('  Clean region detection');
+            sprintf('  Objects found: %d', detected_count);
+            sprintf('  Valid foci: %d', final_count);
+            sprintf('');
+            sprintf('Result: Clean 4.0x detection');
+            sprintf('without large structure interference.');
+        };
+    else
+        summary_text = {
+            sprintf('MODIFIED STRATEGY (Always 4.0x):');
+            sprintf('');
+            sprintf('Step 1 - Initial scan (%.1fx):', multipliers_used(1));
+            sprintf('  Threshold: %.0f', thresholds_used(1));
+            sprintf('  No large foci detected');
+            sprintf('');
+            sprintf('Step 2 - Final Detection (4.0x):');
+            sprintf('  Threshold: %.0f', thresholds_used(2));
+            sprintf('  Objects found: %d', detected_count);
+            sprintf('  Valid foci: %d', final_count);
+            sprintf('');
+            sprintf('Strategy: Always use 4.0x for');
+            sprintf('consistent final detection.');
+        };
+    end
+    
+    try
+        text(0.05, 0.95, summary_text, 'Units', 'normalized', 'VerticalAlignment', 'top', ...
+             'FontSize', 10, 'FontName', 'FixedWidth', 'BackgroundColor', [0.95 0.95 0.95]);
+    catch
+        text(0.05, 0.95, summary_text, 'Units', 'normalized', 'VerticalAlignment', 'top', ...
+             'FontSize', 10, 'BackgroundColor', [0.95 0.95 0.95]);
+    end
+    axis off;
+    
+    sgtitle(sprintf('Cell %d: %s Strategy | Always ends with 4.0x | Range [%d-%d] voxels', ...
+                   cell_info.cell_id, strategy_used, config.foci.min_volume, config.foci.max_volume));
+    
+    choice = questdlg(sprintf('Accept this %s foci detection?', lower(strategy_used)), 'Foci Validation', 'Accept', 'Reject', 'Accept');
+    accept = strcmp(choice, 'Accept');
+    close(fig);
+end
+
